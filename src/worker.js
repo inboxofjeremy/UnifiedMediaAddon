@@ -328,36 +328,38 @@ async function getMeta(env, type, id) {
 }
 
 async function getStreams(env, type, id) {
-  const match = id.match(/^(tt[^:]+|tmdb:\\d+|tvdb:\\d+)(?::(\\d+):(\\d+))?$/i);
-  if (!match) return [];
-  const baseId = match[1];
-  const field = baseId.startsWith("tt") ? "imdb_id" : baseId.startsWith("tmdb:") ? "tmdb_id" : "tvdb_id";
-  const value = baseId.startsWith("tt") ? baseId : baseId.slice(baseId.indexOf(":") + 1);
-  const rows = await env.DB.prepare(
-    `SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.${field}=? AND i.item_type=? LIMIT 10`
-  ).bind(value, type === "movie" ? "movie" : "series").all();
+  const match = id.match(/^(tt[^:]+|tmdb:\d+|tvdb:\d+)(?::(\d+):(\d+))?$/i);
+  const local = id.match(/^umla:([^:]+):(.+)$/);
+  if (!match && !local) return [];
+  const baseId = match?.[1] || null;
+  const field = baseId ? (baseId.startsWith("tt") ? "imdb_id" : baseId.startsWith("tmdb:") ? "tmdb_id" : "tvdb_id") : null;
+  const value = baseId ? (baseId.startsWith("tt") ? baseId : baseId.slice(baseId.indexOf(":") + 1)) : null;
+  const rows = field
+    ? await env.DB.prepare(\`SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.\${field}=? AND i.item_type=? LIMIT 10\`).bind(value, type === "movie" ? "movie" : "series").all()
+    : await env.DB.prepare("SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.source_id=? AND i.source_item_id=? AND i.item_type=? LIMIT 1").bind(local[1], local[2], type === "movie" ? "movie" : "series").all();
   const streams = [];
   const configs = JSON.parse(env.SOURCES_CONFIG || "{}");
   for (const row of rows.results || []) {
     const cfg = configs[row.source_id];
     if (!cfg) continue;
     try {
+      let playbackId = row.source_item_id;
+      if (type === "series") {
+        if (!match || match[2] === undefined) continue;
+        const ep = await env.DB.prepare("SELECT * FROM source_items WHERE source_id=? AND series_source_item_id=? AND item_type='episode' AND season_number=? AND episode_number=? AND generation=(SELECT refresh_generation FROM source_state WHERE source_id=?) LIMIT 1")
+          .bind(row.source_id, row.source_item_id, Number(match[2]), Number(match[3]), row.source_id).first();
+        if (!ep) continue;
+        playbackId = ep.source_item_id;
+      }
       if (cfg.type === "jellyfin") {
         const session = await jellyfinAuth(cfg);
-        let itemId = row.source_item_id;
-        if (type === "series") {
-          const ep = await env.DB.prepare("SELECT * FROM source_items WHERE source_id=? AND series_source_item_id=? AND item_type='episode' AND season_number=? AND episode_number=? AND generation=(SELECT refresh_generation FROM source_state WHERE source_id=?) LIMIT 1")
-            .bind(row.source_id, row.source_item_id, Number(match[2] || 0), Number(match[3] || 0), row.source_id).first();
-          if (!ep) continue;
-          itemId = ep.source_item_id;
-        }
-        const url = new URL(session.base + "/Videos/" + encodeURIComponent(itemId) + "/stream");
+        const url = new URL(session.base + "/Videos/" + encodeURIComponent(playbackId) + "/stream");
         url.searchParams.set("static", "true");
         url.searchParams.set("api_key", session.token);
         streams.push({ name: row.source_id, title: row.source_id.toUpperCase(), url: url.toString() });
       } else if (cfg.type === "silo") {
         const session = await siloLogin(cfg);
-        const detail = await siloGet(session, "/api/v2/catalog/items/" + encodeURIComponent(row.source_item_id));
+        const detail = await siloGet(session, "/api/v2/catalog/items/" + encodeURIComponent(playbackId));
         const versions = detail.versions || detail.playback_variants?.flatMap(v => (v.parts || []).flatMap(p => p.versions || [])) || [];
         const file = versions.find(v => v.file_id || v.media_file_id);
         const fileId = file?.file_id || file?.media_file_id;
@@ -374,7 +376,6 @@ async function getStreams(env, type, id) {
   }
   return streams;
 }
-
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
