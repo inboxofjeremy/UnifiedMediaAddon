@@ -54,3 +54,11 @@ CREATE TABLE IF NOT EXISTS addon_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Composite indexes for the on-demand catalogue and latest-episode sort.
+CREATE INDEX IF NOT EXISTS idx_source_items_type_generation
+  ON source_items(item_type,generation);
+CREATE INDEX IF NOT EXISTS idx_source_items_episode_dates
+  ON source_items(source_id,series_source_item_id,item_type,generation,air_date);
+CREATE INDEX IF NOT EXISTS idx_source_items_source_type_generation
+  ON source_items(source_id,item_type,generation);
