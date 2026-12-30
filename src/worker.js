@@ -227,9 +227,32 @@ async function refreshJellyfin(env, source, cfg) {
 async function saveRows(env, rows, generation) {
   for (let i = 0; i < rows.length; i += 50) {
     const batch = rows.slice(i, i + 50).map(row => env.DB.prepare(
-      `INSERT OR REPLACE INTO source_items
+      `INSERT INTO source_items
       (source_id,source_item_id,item_type,title,year,release_date,air_date,series_source_item_id,season_number,episode_number,imdb_id,tmdb_id,tvdb_id,poster_url,backdrop_url,overview,payload_json,updated_at,generation)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(source_id,source_item_id,generation) DO UPDATE SET
+        item_type=excluded.item_type,title=excluded.title,year=excluded.year,
+        release_date=excluded.release_date,air_date=excluded.air_date,
+        series_source_item_id=excluded.series_source_item_id,
+        season_number=excluded.season_number,episode_number=excluded.episode_number,
+        imdb_id=excluded.imdb_id,tmdb_id=excluded.tmdb_id,tvdb_id=excluded.tvdb_id,
+        poster_url=excluded.poster_url,backdrop_url=excluded.backdrop_url,
+        overview=excluded.overview,payload_json=excluded.payload_json,updated_at=excluded.updated_at
+      WHERE source_items.item_type IS NOT excluded.item_type
+        OR source_items.title IS NOT excluded.title
+        OR source_items.year IS NOT excluded.year
+        OR source_items.release_date IS NOT excluded.release_date
+        OR source_items.air_date IS NOT excluded.air_date
+        OR source_items.series_source_item_id IS NOT excluded.series_source_item_id
+        OR source_items.season_number IS NOT excluded.season_number
+        OR source_items.episode_number IS NOT excluded.episode_number
+        OR source_items.imdb_id IS NOT excluded.imdb_id
+        OR source_items.tmdb_id IS NOT excluded.tmdb_id
+        OR source_items.tvdb_id IS NOT excluded.tvdb_id
+        OR source_items.poster_url IS NOT excluded.poster_url
+        OR source_items.backdrop_url IS NOT excluded.backdrop_url
+        OR source_items.overview IS NOT excluded.overview
+        OR source_items.payload_json IS NOT excluded.payload_json`
     ).bind(
       row.source, row.sourceItemId, row.type, row.title, row.year, row.releaseDate, row.airDate,
       row.seriesId, row.season, row.episode, row.ids.imdb, row.ids.tmdb, row.ids.tvdb,
@@ -298,11 +321,20 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
   const pageSize = 100;
   const wantedPages = Math.max(1, Math.ceil(targetCount / pageSize));
   const kind = cfg.type;
+  // Do not authenticate to a source just to serve a fresh cached page.
+  // A session is created lazily only when a page actually needs refreshing.
   let session = null;
-  try {
-    session = kind === "silo" ? await siloLogin(cfg) : await jellyfinAuth(cfg);
-  } catch (error) {
-    // Cached pages remain usable while a source is unavailable.
+  let loginAttempted = false;
+  async function getSession() {
+    if (!loginAttempted) {
+      loginAttempted = true;
+      try {
+        session = kind === "silo" ? await siloLogin(cfg) : await jellyfinAuth(cfg);
+      } catch (_) {
+        session = null;
+      }
+    }
+    return session;
   }
 
   const loaded = [];
@@ -310,13 +342,10 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
     const cacheKey = "catalog-page:" + source + ":" + type + ":" + pageIndex;
     let cached = await readPageCache(env, cacheKey);
     const fresh = cached?.fetched_at && Date.now() - Date.parse(cached.fetched_at) < 1 * 60 * 60 * 1000;
-    // Establish the parent row before any source_items write. Also repair pages
-    // cached by an earlier request that failed between cache and database writes.
-    await env.DB.prepare(
-      "INSERT INTO source_state(source_id,source_kind,refresh_generation) VALUES(?,?,1) ON CONFLICT(source_id) DO UPDATE SET source_kind=excluded.source_kind"
-    ).bind(source, kind).run();
-    if (!fresh && session) {
-      try {
+    if (!fresh) {
+      const activeSession = await getSession();
+      if (activeSession) try {
+        let session = activeSession;
         let page;
         if (kind === "silo") {
           let cursor = null;
@@ -359,9 +388,11 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
           if (row?.sourceItemId) return row;
           return null;
         }).filter(Boolean);
+        // Create the parent row only when a source page is actually fetched.
         await env.DB.prepare("INSERT OR IGNORE INTO source_state(source_id,source_kind,refresh_generation) VALUES(?,?,1)")
           .bind(source, kind).run();
         await saveRows(env, rows, 1);
+        cached.saved_to_db = true;
         await writePageCache(env, cacheKey, cached);
         const totalCached = await env.DB.prepare("SELECT COUNT(*) AS count FROM source_items WHERE source_id=? AND generation=1").bind(source).first();
         await env.DB.prepare(
@@ -384,8 +415,13 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
       }
       return row;
     }).filter(row => row?.sourceItemId);
-    // Always reconcile cached pages into D1; this makes a failed prior write recoverable.
-    await saveRows(env, rows, 1);
+    // Older cache entries may predate the saved marker. Reconcile each such
+    // page once, then leave D1 untouched on subsequent cache hits.
+    if (!cached.saved_to_db) {
+      await saveRows(env, rows, 1);
+      cached.saved_to_db = true;
+      await writePageCache(env, cacheKey, cached);
+    }
     loaded.push(...rows);
     if (!cached.has_more) break;
   }
@@ -398,8 +434,19 @@ async function getCatalog(env, type, skip = 0) {
   await Promise.all(SOURCES.filter(source => configs[source] && configs[source].enabled !== false)
     .map(source => loadSourceWindow(env, source, configs[source], type, targetCount).catch(() => [])));
 
+  const resultCacheKey = "catalog-result:" + type + ":" + Math.floor(skip / 100);
+  const cachedResult = await readPageCache(env, resultCacheKey);
+  if (cachedResult?.fetched_at && Date.now() - Date.parse(cachedResult.fetched_at) < 5 * 60 * 1000) {
+    return cachedResult.metas || [];
+  }
+
   const rows = await env.DB.prepare(
-    `WITH active AS (
+    `WITH episode_dates AS (
+      SELECT source_id,series_source_item_id,generation,MAX(air_date) AS latest_episode_date
+      FROM source_items
+      WHERE item_type='episode' AND generation=1 AND air_date IS NOT NULL
+      GROUP BY source_id,series_source_item_id,generation
+    ), active AS (
       SELECT i.*,
         CASE
           WHEN i.imdb_id IS NOT NULL AND i.imdb_id<>'' THEN 'imdb:' || lower(i.imdb_id)
@@ -407,13 +454,12 @@ async function getCatalog(env, type, skip = 0) {
           WHEN i.tvdb_id IS NOT NULL AND i.tvdb_id<>'' THEN 'tvdb:' || i.tvdb_id
           ELSE 'title:' || lower(trim(i.title)) || ':' || COALESCE(CAST(i.year AS TEXT),'')
         END AS dedupe_key,
-        CASE WHEN ?='series' THEN COALESCE(
-          (SELECT MAX(e.air_date) FROM source_items e
-           WHERE e.source_id=i.source_id AND e.series_source_item_id=i.source_item_id
-             AND e.item_type='episode' AND e.generation=i.generation),
-          i.air_date
-        ) ELSE i.release_date END AS sort_date
+        CASE WHEN ?='series' THEN COALESCE(ed.latest_episode_date,i.air_date)
+             ELSE i.release_date END AS sort_date
       FROM source_items i
+      LEFT JOIN episode_dates ed
+        ON ed.source_id=i.source_id AND ed.series_source_item_id=i.source_item_id
+       AND ed.generation=i.generation
       WHERE i.item_type=? AND i.generation=1
     ), ranked AS (
       SELECT active.*,
@@ -428,12 +474,14 @@ async function getCatalog(env, type, skip = 0) {
     ORDER BY sort_date DESC, title COLLATE NOCASE ASC
     LIMIT 100 OFFSET ?`
   ).bind(type, type, Math.max(0, skip)).all();
-  return (rows.results || []).map(row => ({
+  const metas = (rows.results || []).map(row => ({
     id: catalogId(row), type: type === "movie" ? "movie" : "series",
     name: row.title, year: row.year ? String(row.year) : undefined,
     poster: row.poster_url || undefined, background: row.backdrop_url || undefined,
     description: row.overview || undefined, releaseInfo: row.year ? String(row.year) : undefined
   }));
+  await writePageCache(env, resultCacheKey, { fetched_at: new Date().toISOString(), metas });
+  return metas;
 }
 async function ensureSeriesEpisodes(env, seriesRow, cfg) {
   const cacheKey = "series-episodes:" + seriesRow.source_id + ":" + seriesRow.source_item_id;
