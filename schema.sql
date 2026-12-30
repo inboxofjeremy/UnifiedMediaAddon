@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS source_items (
   payload_json TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   generation INTEGER NOT NULL,
-  PRIMARY KEY (source_id, source_item_id),
+  PRIMARY KEY (source_id, source_item_id, generation),
   FOREIGN KEY (source_id) REFERENCES source_state(source_id) ON DELETE CASCADE
 );
 
