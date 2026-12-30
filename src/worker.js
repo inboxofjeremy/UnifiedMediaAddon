@@ -327,14 +327,25 @@ async function getMeta(env, type, id) {
     description: row.overview || undefined, releaseInfo: row.year ? String(row.year) : undefined
   };
   if (type === "series") {
-    const episodes = await env.DB.prepare(
-      "SELECT * FROM source_items WHERE source_id=? AND series_source_item_id=? AND item_type='episode' AND generation=(SELECT refresh_generation FROM source_state WHERE source_id=?) ORDER BY season_number,episode_number"
-    ).bind(row.source_id, row.source_item_id, row.source_id).all();
-    meta.videos = (episodes.results || []).map(ep => ({
-      id: id + ":" + (ep.season_number ?? 0) + ":" + (ep.episode_number ?? 0),
-      title: ep.title, season: ep.season_number ?? 0, episode: ep.episode_number ?? 0,
-      released: ep.air_date || undefined
-    }));
+    const episodePages = await Promise.all((rows.results || []).map(series =>
+      env.DB.prepare(
+        "SELECT * FROM source_items WHERE source_id=? AND series_source_item_id=? AND item_type='episode' AND generation=(SELECT refresh_generation FROM source_state WHERE source_id=?) ORDER BY season_number,episode_number"
+      ).bind(series.source_id, series.source_item_id, series.source_id).all()
+    ));
+    const episodesByNumber = new Map();
+    for (const page of episodePages) {
+      for (const ep of page.results || []) {
+        const key = String(ep.season_number ?? 0) + ":" + String(ep.episode_number ?? 0);
+        if (!episodesByNumber.has(key)) episodesByNumber.set(key, ep);
+      }
+    }
+    meta.videos = [...episodesByNumber.values()]
+      .sort((a,b) => (a.season_number ?? 0) - (b.season_number ?? 0) || (a.episode_number ?? 0) - (b.episode_number ?? 0))
+      .map(ep => ({
+        id: id + ":" + (ep.season_number ?? 0) + ":" + (ep.episode_number ?? 0),
+        title: ep.title, season: ep.season_number ?? 0, episode: ep.episode_number ?? 0,
+        released: ep.air_date || undefined
+      }));
   }
   return meta;
 }
