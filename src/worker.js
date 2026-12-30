@@ -75,9 +75,25 @@ async function siloLogin(cfg) {
   if (!r.ok) throw new Error("Silo login failed (" + r.status + ")");
   const t = await r.json();
   if (!t.access_token || !t.refresh_token) throw new Error("Silo login response was incomplete");
+
+  // If no profile ID was supplied, discover the account's profiles and use
+  // its primary profile (falling back to the first available profile).
+  let profileId = cfg.profileId || null;
+  if (!profileId) {
+    const profilesResponse = await fetch(base + "/api/v2/profiles", {
+      headers: { authorization: "Bearer " + t.access_token }
+    });
+    if (!profilesResponse.ok) throw new Error("Silo profile discovery failed (" + profilesResponse.status + ")");
+    const profilesData = await profilesResponse.json();
+    const profiles = Array.isArray(profilesData.items) ? profilesData.items : [];
+    const selected = profiles.find(profile => profile.is_primary) || profiles[0];
+    if (!selected?.id) throw new Error("Silo returned no available profiles");
+    profileId = selected.id;
+  }
+
   let profileToken = null;
   if (cfg.pin) {
-    const p = await fetch(base + "/api/v2/profiles/" + encodeURIComponent(cfg.profileId) + "/verify-pin", {
+    const p = await fetch(base + "/api/v2/profiles/" + encodeURIComponent(profileId) + "/verify-pin", {
       method: "POST",
       headers: { authorization: "Bearer " + t.access_token, "content-type": "application/json" },
       body: JSON.stringify({ pin: String(cfg.pin) })
@@ -91,7 +107,7 @@ async function siloLogin(cfg) {
     base,
     headers: {
       authorization: "Bearer " + t.access_token,
-      "X-Profile-Id": String(cfg.profileId),
+      "X-Profile-Id": String(profileId),
       ...(profileToken ? { "X-Profile-Token": profileToken } : {})
     }
   };
