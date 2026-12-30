@@ -332,18 +332,13 @@ async function getMeta(env, type, id) {
         "SELECT * FROM source_items WHERE source_id=? AND series_source_item_id=? AND item_type='episode' AND generation=(SELECT refresh_generation FROM source_state WHERE source_id=?) ORDER BY season_number,episode_number"
       ).bind(series.source_id, series.source_item_id, series.source_id).all()
     ));
-    const episodesByNumber = new Map();
-    for (const page of episodePages) {
-      for (const ep of page.results || []) {
-        const key = String(ep.season_number ?? 0) + ":" + String(ep.episode_number ?? 0);
-        if (!episodesByNumber.has(key)) episodesByNumber.set(key, ep);
-      }
-    }
+    const allEpisodes = episodePages.flatMap(page => page.results || []);
     const episodesById = new Map();
-    for (const ep of episodesByNumber.values()) {
+    for (const ep of allEpisodes) {
       const episodeId = ep.imdb_id ? "umep:imdb:" + ep.imdb_id :
         ep.tmdb_id ? "umep:tmdb:" + ep.tmdb_id :
         ep.tvdb_id ? "umep:tvdb:" + ep.tvdb_id :
+        ep.air_date ? "umep:match:" + encodeURIComponent(ep.title.toLowerCase().trim() + "|" + ep.air_date) :
         "umep:src:" + ep.source_id + ":" + ep.source_item_id;
       if (!episodesById.has(episodeId)) episodesById.set(episodeId, ep);
     }
@@ -363,6 +358,10 @@ async function getStreams(env, type, id) {
     const p = id.split(":");
     if (p[1] === "src" && p.length >= 4) {
       rows = await env.DB.prepare("SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.source_id=? AND i.source_item_id=? AND i.item_type='episode' LIMIT 1").bind(p[2], p.slice(3).join(":")).all();
+    } else if (p[1] === "match") {
+      const parts = decodeURIComponent(p.slice(2).join(":")).split("|");
+      if (parts.length !== 2 || !parts[1]) return [];
+      rows = await env.DB.prepare("SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.item_type='episode' AND lower(trim(i.title))=? AND i.air_date=? LIMIT 10").bind(parts[0], parts[1]).all();
     } else if (["imdb","tmdb","tvdb"].includes(p[1])) {
       const field = p[1] === "imdb" ? "imdb_id" : p[1] === "tmdb" ? "tmdb_id" : "tvdb_id";
       rows = await env.DB.prepare(`SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.item_type='episode' AND i.${field}=? LIMIT 10`).bind(p.slice(2).join(":")).all();
