@@ -183,6 +183,24 @@ async function refreshJellyfin(env, source, cfg) {
       }).filter(Boolean);
       await saveRows(env, rows, generation);
       count += rows.length;
+      for (const show of items.filter(x => type === "Series")) {
+        let epStart = 0;
+        while (true) {
+          const epData = await jellyfinGet(session, "/Shows/" + encodeURIComponent(show.Id) + "/Episodes", {
+            userId: session.userId, fields: "ProviderIds,Overview,PremiereDate,ProductionYear,ParentIndexNumber,IndexNumber,SeriesId,ImageTags",
+            startIndex: epStart, limit: PAGE_SIZE
+          });
+          const eps = (epData.Items || []).map(ep => {
+            const row = itemRecord(source, "jellyfin", { ...ep, Type: "Episode", SeriesId: show.Id, series_id: show.Id });
+            if (row) row.poster = ep.ImageTags?.Primary ? session.base + "/Items/" + encodeURIComponent(ep.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : null;
+            return row;
+          }).filter(Boolean);
+          await saveRows(env, eps, generation);
+          count += eps.length;
+          epStart += (epData.Items || []).length;
+          if (!(epData.Items || []).length || (epData.Items || []).length < PAGE_SIZE || epStart >= Number(epData.TotalRecordCount || 0)) break;
+        }
+      }
       startIndex += items.length;
       if (!items.length || items.length < PAGE_SIZE || startIndex >= Number(data.TotalRecordCount || 0)) break;
     }
@@ -252,8 +270,16 @@ function dedupeKey(row) {
 
 async function getCatalog(env, type, skip = 0) {
   const rows = await env.DB.prepare(
-    "SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.item_type=? ORDER BY i.source_id,i.source_item_id LIMIT 20000"
-  ).bind(type).all();
+    `SELECT i.*,
+      CASE WHEN ?='series' THEN COALESCE(
+        (SELECT MAX(e.air_date) FROM source_items e
+         WHERE e.source_id=i.source_id AND e.series_source_item_id=i.source_item_id
+           AND e.item_type='episode' AND e.generation=i.generation),
+        i.air_date
+      ) ELSE i.air_date END AS sort_air_date
+     FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation
+     WHERE i.item_type=? ORDER BY i.source_id,i.source_item_id LIMIT 20000`
+  ).bind(type,type).all();
   const chosen = new Map();
   for (const row of rows.results || []) {
     const key = dedupeKey(row);
@@ -262,8 +288,8 @@ async function getCatalog(env, type, skip = 0) {
   }
   const items = [...chosen.values()];
   items.sort((a,b) => {
-    const da = type === "movie" ? a.release_date : a.air_date;
-    const db = type === "movie" ? b.release_date : b.air_date;
+    const da = type === "movie" ? a.release_date : a.sort_air_date;
+    const db = type === "movie" ? b.release_date : b.sort_air_date;
     return String(db || "").localeCompare(String(da || "")) || a.title.localeCompare(b.title);
   });
   return items.slice(skip, skip + 100).map(row => ({
