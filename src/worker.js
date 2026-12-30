@@ -390,7 +390,7 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
 
 async function getCatalog(env, type, skip = 0) {
   const configs = JSON.parse(env.SOURCES_CONFIG || "{}");
-  const targetCount = Math.max(100, Math.min(1000, skip + 100));
+  const targetCount = Math.max(100, skip + 100);
   await Promise.all(SOURCES.filter(source => configs[source] && configs[source].enabled !== false)
     .map(source => loadSourceWindow(env, source, configs[source], type, targetCount).catch(() => [])));
 
@@ -595,8 +595,8 @@ export default {
       description: "Combined Plexy, Binge and Void libraries",
       resources: ["catalog", "meta", "stream"], types: ["movie", "series"],
       catalogs: [
-        { type: "movie", id: "unified_movies", name: "Movies" },
-        { type: "series", id: "unified_tv", name: "TV Shows" }
+        { type: "movie", id: "unified_movies", name: "Movies", extra: [{ name: "skip", isRequired: false }] },
+        { type: "series", id: "unified_tv", name: "TV Shows", extra: [{ name: "skip", isRequired: false }] }
       ],
       idPrefixes: ["tt", "tmdb:", "tvdb:", "umla:", "umep:"]
     });
