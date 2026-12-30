@@ -375,14 +375,19 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
             sortBy: type === "movie" ? "PremiereDate" : "DateLastMediaAdded",
             sortOrder: "Descending", startIndex: pageIndex * pageSize, limit: pageSize
           });
-          page = { items: data.Items || [], has_more: pageIndex * pageSize + (data.Items || []).length < (data.TotalRecordCount || 0) };
+          const jellyItems = (data.Items || []).map(raw => ({
+            ...raw,
+            _unified_poster: raw.ImageTags?.Primary ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : null,
+            _unified_backdrop: raw.BackdropImageTags?.[0] ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : null
+          }));
+          page = { items: jellyItems, has_more: pageIndex * pageSize + jellyItems.length < (data.TotalRecordCount || 0) };
         }
         cached = { ...page, fetched_at: new Date().toISOString() };
         const rows = cached.items.map(raw => {
           const row = itemRecord(source, kind, { ...raw, type: raw.type || (type === "movie" ? "movie" : "series") });
           if (row && kind === "jellyfin") {
-            row.poster = raw.ImageTags?.Primary ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : null;
-            row.backdrop = raw.BackdropImageTags?.[0] ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : null;
+            row.poster = raw._unified_poster || (session && raw.ImageTags?.Primary ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : null);
+            row.backdrop = raw._unified_backdrop || (session && raw.BackdropImageTags?.[0] ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : null);
             if (type === "series") row.airDate = normalizeDate(raw.LastEpisode?.PremiereDate || raw.DateLastMediaAdded || raw.PremiereDate);
           }
           if (row?.sourceItemId) return row;
@@ -409,8 +414,8 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
     const rows = cached.items.map(raw => {
       const row = itemRecord(source, kind, { ...raw, type: raw.type || (type === "movie" ? "movie" : "series") });
       if (row && kind === "jellyfin") {
-        row.poster = raw.ImageTags?.Primary && session ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : row.poster;
-        row.backdrop = raw.BackdropImageTags?.[0] && session ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : row.backdrop;
+        row.poster = raw._unified_poster || (session && raw.ImageTags?.Primary ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : row.poster);
+        row.backdrop = raw._unified_backdrop || (session && raw.BackdropImageTags?.[0] ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : row.backdrop);
         if (type === "series") row.airDate = normalizeDate(raw.LastEpisode?.PremiereDate || raw.DateLastMediaAdded || raw.PremiereDate);
       }
       return row;
