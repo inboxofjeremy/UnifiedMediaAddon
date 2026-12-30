@@ -1,0 +1,399 @@
+const SOURCES = ["plexy", "binge", "void"];
+const PAGE_SIZE = 200;
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*" }
+  });
+}
+
+function cleanBase(url) {
+  return String(url || "").replace(/\/+$/, "");
+}
+
+function normalizeDate(value) {
+  if (!value) return null;
+  const s = String(value);
+  const m = s.match(/^\d{4}-\d{2}-\d{2}/);
+  if (m) return m[0];
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
+}
+
+function providerIds(item) {
+  const p = item.ProviderIds || item.provider_ids || item.providerIds || item.external_ids || {};
+  const imdb = item.imdb_id || item.imdb || p.Imdb || p.imdb || p.imdb_id || null;
+  const tmdb = item.tmdb_id || item.tmdb || p.Tmdb || p.tmdb || p.tmdb_id || null;
+  const tvdb = item.tvdb_id || item.tvdb || p.Tvdb || p.tvdb || p.tvdb_id || null;
+  return {
+    imdb: imdb ? String(imdb).replace(/^tt/i, "tt") : null,
+    tmdb: tmdb ? String(tmdb) : null,
+    tvdb: tvdb ? String(tvdb) : null
+  };
+}
+
+function itemRecord(source, kind, item) {
+  const silo = kind === "silo";
+  const ids = providerIds(item);
+  const typeRaw = String(item.type || item.Type || "").toLowerCase();
+  const type = typeRaw === "movie" ? "movie" :
+    (typeRaw === "series" || typeRaw === "tv" ? "series" :
+    (typeRaw === "episode" ? "episode" : null));
+  if (!type) return null;
+  const title = item.title || item.Name || item.name || item.episode_title || "";
+  if (!title) return null;
+  const date = normalizeDate(item.release_date || item.releaseDate || item.PremiereDate || item.air_date || item.first_air_date);
+  const poster = item.poster_url || item.poster || item.Poster || null;
+  const backdrop = item.backdrop_url || item.backdrop || null;
+  return {
+    source,
+    sourceItemId: String(item.content_id || item.Id || item.id || ""),
+    type,
+    title,
+    year: Number(item.year || item.ProductionYear || (date && date.slice(0, 4))) || null,
+    releaseDate: normalizeDate(item.release_date || item.PremiereDate || item.first_air_date),
+    airDate: normalizeDate(item.air_date || item.AirDate || (type === "episode" ? item.release_date : null)),
+    seriesId: item.series_id || item.SeriesId || item.series_content_id || null,
+    season: Number.isInteger(Number(item.season_number ?? item.ParentIndexNumber)) ? Number(item.season_number ?? item.ParentIndexNumber) : null,
+    episode: Number.isInteger(Number(item.episode_number ?? item.IndexNumber)) ? Number(item.episode_number ?? item.IndexNumber) : null,
+    ids,
+    poster,
+    backdrop,
+    overview: item.overview || item.Overview || item.summary || "",
+    payload: item
+  };
+}
+
+async function siloLogin(cfg) {
+  const base = cleanBase(cfg.serverUrl);
+  const r = await fetch(base + "/api/v2/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: cfg.username, password: cfg.password })
+  });
+  if (!r.ok) throw new Error("Silo login failed (" + r.status + ")");
+  const t = await r.json();
+  if (!t.access_token || !t.refresh_token) throw new Error("Silo login response was incomplete");
+  let profileToken = null;
+  if (cfg.pin) {
+    const p = await fetch(base + "/api/v2/profiles/" + encodeURIComponent(cfg.profileId) + "/verify-pin", {
+      method: "POST",
+      headers: { authorization: "Bearer " + t.access_token, "content-type": "application/json" },
+      body: JSON.stringify({ pin: String(cfg.pin) })
+    });
+    if (!p.ok) throw new Error("Silo profile PIN verification failed (" + p.status + ")");
+    const v = await p.json();
+    if (!v.valid || !v.profile_token) throw new Error("Silo rejected the profile PIN");
+    profileToken = v.profile_token;
+  }
+  return {
+    base,
+    headers: {
+      authorization: "Bearer " + t.access_token,
+      "X-Profile-Id": String(cfg.profileId),
+      ...(profileToken ? { "X-Profile-Token": profileToken } : {})
+    }
+  };
+}
+
+async function siloGet(session, path, params = {}) {
+  const url = new URL(session.base + path);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
+  const r = await fetch(url, { headers: session.headers });
+  if (!r.ok) throw new Error("Silo request failed (" + r.status + ") " + path);
+  return r.json();
+}
+
+async function refreshSilo(env, source, cfg, kind) {
+  const session = await siloLogin(cfg);
+  const state = await env.DB.prepare("SELECT refresh_generation FROM source_state WHERE source_id=?").bind(source).first();
+  const generation = Number(state?.refresh_generation || 0) + 1;
+  let count = 0;
+  for (const type of ["movie", "series", "episode"]) {
+    let cursor = null;
+    let pages = 0;
+    do {
+      const data = await siloGet(session, "/api/v2/catalog", {
+        source: "query", type, limit: PAGE_SIZE, cursor, image_size: "medium"
+      });
+      const items = Array.isArray(data) ? data : (data.items || []);
+      const batch = [];
+      for (const raw of items) {
+        const row = itemRecord(source, kind, raw);
+        if (row?.sourceItemId) batch.push(row);
+      }
+      await saveRows(env, batch, generation);
+      count += batch.length;
+      cursor = data.page?.next_cursor || null;
+      pages++;
+      if (!data.page?.has_more || !cursor) break;
+      if (pages > 1000) throw new Error("Silo pagination safety limit reached");
+    } while (true);
+  }
+  await promoteGeneration(env, source, "silo", generation, count);
+}
+
+async function jellyfinAuth(cfg) {
+  const base = cleanBase(cfg.serverUrl);
+  const r = await fetch(base + "/Users/AuthenticateByName", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "X-Emby-Authorization": 'MediaBrowser Client="Unified Media Library", Device="Cloudflare Worker", DeviceId="unified-media-addon", Version="1.0.0"'
+    },
+    body: JSON.stringify({ Username: cfg.username, Pw: cfg.password })
+  });
+  if (!r.ok) throw new Error("Jellyfin login failed (" + r.status + ")");
+  const data = await r.json();
+  if (!data.AccessToken || !data.User?.Id) throw new Error("Jellyfin login response was incomplete");
+  return { base, token: data.AccessToken, userId: data.User.Id };
+}
+
+async function jellyfinGet(session, path, params = {}) {
+  const url = new URL(session.base + path);
+  url.searchParams.set("api_key", session.token);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+  const r = await fetch(url, { headers: { "X-Emby-Token": session.token } });
+  if (!r.ok) throw new Error("Jellyfin request failed (" + r.status + ") " + path);
+  return r.json();
+}
+
+async function refreshJellyfin(env, source, cfg) {
+  const session = await jellyfinAuth(cfg);
+  const state = await env.DB.prepare("SELECT refresh_generation FROM source_state WHERE source_id=?").bind(source).first();
+  const generation = Number(state?.refresh_generation || 0) + 1;
+  let count = 0;
+  for (const type of ["Movie", "Series"]) {
+    let startIndex = 0;
+    while (true) {
+      const data = await jellyfinGet(session, "/Items", {
+        userId: session.userId, includeItemTypes: type, recursive: true,
+        fields: "ProviderIds,Overview,PremiereDate,ProductionYear,ParentIndexNumber,IndexNumber,SeriesId,ImageTags,BackdropImageTags",
+        startIndex, limit: PAGE_SIZE
+      });
+      const items = data.Items || [];
+      const rows = items.map(item => {
+        const row = itemRecord(source, "jellyfin", item);
+        if (row) {
+          row.poster = item.ImageTags?.Primary ? session.base + "/Items/" + encodeURIComponent(item.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : null;
+          row.backdrop = item.BackdropImageTags?.[0] ? session.base + "/Items/" + encodeURIComponent(item.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : null;
+        }
+        return row;
+      }).filter(Boolean);
+      await saveRows(env, rows, generation);
+      count += rows.length;
+      startIndex += items.length;
+      if (!items.length || items.length < PAGE_SIZE || startIndex >= Number(data.TotalRecordCount || 0)) break;
+    }
+  }
+  await promoteGeneration(env, source, "jellyfin", generation, count);
+}
+
+async function saveRows(env, rows, generation) {
+  for (let i = 0; i < rows.length; i += 50) {
+    const batch = rows.slice(i, i + 50).map(row => env.DB.prepare(
+      `INSERT OR REPLACE INTO source_items
+      (source_id,source_item_id,item_type,title,year,release_date,air_date,series_source_item_id,season_number,episode_number,imdb_id,tmdb_id,tvdb_id,poster_url,backdrop_url,overview,payload_json,updated_at,generation)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).bind(
+      row.source, row.sourceItemId, row.type, row.title, row.year, row.releaseDate, row.airDate,
+      row.seriesId, row.season, row.episode, row.ids.imdb, row.ids.tmdb, row.ids.tvdb,
+      row.poster, row.backdrop, row.overview, JSON.stringify(row.payload), new Date().toISOString(), generation
+    ));
+    await env.DB.batch(batch);
+  }
+}
+
+async function promoteGeneration(env, source, kind, generation, count) {
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO source_state(source_id,source_kind,last_success_at,last_attempt_at,last_error,item_count,refresh_generation) VALUES(?,?,datetime('now'),datetime('now'),NULL,?,?) ON CONFLICT(source_id) DO UPDATE SET source_kind=excluded.source_kind,last_success_at=excluded.last_success_at,last_attempt_at=excluded.last_attempt_at,last_error=NULL,item_count=excluded.item_count,refresh_generation=excluded.refresh_generation")
+      .bind(source, kind, count, generation),
+    env.DB.prepare("DELETE FROM source_items WHERE source_id=? AND generation<>?").bind(source, generation)
+  ]);
+}
+
+async function refreshOne(env, source, cfg) {
+  const now = new Date().toISOString();
+  await env.DB.prepare("INSERT INTO source_state(source_id,source_kind,last_attempt_at) VALUES(?,?,?) ON CONFLICT(source_id) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,last_error=NULL")
+    .bind(source, cfg.type, now).run();
+  try {
+    if (cfg.type === "silo") await refreshSilo(env, source, cfg, "silo");
+    else if (cfg.type === "jellyfin") await refreshJellyfin(env, source, cfg);
+    else throw new Error("Unsupported source type");
+  } catch (error) {
+    await env.DB.prepare("UPDATE source_state SET last_attempt_at=?,last_error=? WHERE source_id=?")
+      .bind(now, String(error?.message || error).slice(0, 500), source).run();
+  }
+}
+
+async function refreshAll(env) {
+  const configs = JSON.parse(env.SOURCES_CONFIG || "{}");
+  for (const source of SOURCES) {
+    const cfg = configs[source];
+    if (cfg?.enabled === false || !cfg) continue;
+    await refreshOne(env, source, cfg);
+  }
+}
+
+function catalogId(row) {
+  if (row.imdb_id) return row.imdb_id.startsWith("tt") ? row.imdb_id : "tt" + row.imdb_id;
+  if (row.tmdb_id) return "tmdb:" + row.tmdb_id;
+  if (row.tvdb_id) return "tvdb:" + row.tvdb_id;
+  return "umla:" + row.source_id + ":" + row.source_item_id;
+}
+
+function dedupeKey(row) {
+  if (row.imdb_id) return "imdb:" + row.imdb_id.replace(/^tt/i, "");
+  if (row.tmdb_id) return "tmdb:" + row.tmdb_id;
+  if (row.tvdb_id) return "tvdb:" + row.tvdb_id;
+  return "title:" + row.title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() + ":" + (row.year || "");
+}
+
+async function getCatalog(env, type, skip = 0) {
+  const rows = await env.DB.prepare(
+    "SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.item_type=? ORDER BY i.source_id,i.source_item_id LIMIT 20000"
+  ).bind(type).all();
+  const chosen = new Map();
+  for (const row of rows.results || []) {
+    const key = dedupeKey(row);
+    const old = chosen.get(key);
+    if (!old || (row.imdb_id && !old.imdb_id) || (row.poster_url && !old.poster_url)) chosen.set(key, row);
+  }
+  const items = [...chosen.values()];
+  items.sort((a,b) => {
+    const da = type === "movie" ? a.release_date : a.air_date;
+    const db = type === "movie" ? b.release_date : b.air_date;
+    return String(db || "").localeCompare(String(da || "")) || a.title.localeCompare(b.title);
+  });
+  return items.slice(skip, skip + 100).map(row => ({
+    id: catalogId(row), type: type === "movie" ? "movie" : "series",
+    name: row.title, year: row.year ? String(row.year) : undefined,
+    poster: row.poster_url || undefined, background: row.backdrop_url || undefined,
+    description: row.overview || undefined, releaseInfo: row.year ? String(row.year) : undefined
+  }));
+}
+
+async function getMeta(env, type, id) {
+  const field = id.startsWith("tt") ? "imdb_id" : id.startsWith("tmdb:") ? "tmdb_id" : id.startsWith("tvdb:") ? "tvdb_id" : null;
+  if (!field) return null;
+  const value = id.startsWith("tmdb:") || id.startsWith("tvdb:") ? id.slice(id.indexOf(":") + 1) : id;
+  const rows = await env.DB.prepare(
+    `SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.item_type=? AND i.${field}=? LIMIT 10`
+  ).bind(type, value).all();
+  const row = rows.results?.[0];
+  if (!row) return null;
+  const meta = {
+    id, type, name: row.title, year: row.year ? String(row.year) : undefined,
+    poster: row.poster_url || undefined, background: row.backdrop_url || undefined,
+    description: row.overview || undefined, releaseInfo: row.year ? String(row.year) : undefined
+  };
+  if (type === "series") {
+    const episodes = await env.DB.prepare(
+      "SELECT * FROM source_items WHERE source_id=? AND series_source_item_id=? AND item_type='episode' AND generation=(SELECT refresh_generation FROM source_state WHERE source_id=?) ORDER BY season_number,episode_number"
+    ).bind(row.source_id, row.source_item_id, row.source_id).all();
+    meta.videos = (episodes.results || []).map(ep => ({
+      id: id + ":" + (ep.season_number ?? 0) + ":" + (ep.episode_number ?? 0),
+      title: ep.title, season: ep.season_number ?? 0, episode: ep.episode_number ?? 0,
+      released: ep.air_date || undefined
+    }));
+  }
+  return meta;
+}
+
+async function getStreams(env, type, id) {
+  const match = id.match(/^(tt[^:]+|tmdb:\\d+|tvdb:\\d+)(?::(\\d+):(\\d+))?$/i);
+  if (!match) return [];
+  const baseId = match[1];
+  const field = baseId.startsWith("tt") ? "imdb_id" : baseId.startsWith("tmdb:") ? "tmdb_id" : "tvdb_id";
+  const value = baseId.startsWith("tt") ? baseId : baseId.slice(baseId.indexOf(":") + 1);
+  const rows = await env.DB.prepare(
+    `SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.${field}=? AND i.item_type=? LIMIT 10`
+  ).bind(value, type === "movie" ? "movie" : "series").all();
+  const streams = [];
+  const configs = JSON.parse(env.SOURCES_CONFIG || "{}");
+  for (const row of rows.results || []) {
+    const cfg = configs[row.source_id];
+    if (!cfg) continue;
+    try {
+      if (cfg.type === "jellyfin") {
+        const session = await jellyfinAuth(cfg);
+        let itemId = row.source_item_id;
+        if (type === "series") {
+          const ep = await env.DB.prepare("SELECT * FROM source_items WHERE source_id=? AND series_source_item_id=? AND item_type='episode' AND season_number=? AND episode_number=? AND generation=(SELECT refresh_generation FROM source_state WHERE source_id=?) LIMIT 1")
+            .bind(row.source_id, row.source_item_id, Number(match[2] || 0), Number(match[3] || 0), row.source_id).first();
+          if (!ep) continue;
+          itemId = ep.source_item_id;
+        }
+        const url = new URL(session.base + "/Videos/" + encodeURIComponent(itemId) + "/stream");
+        url.searchParams.set("static", "true");
+        url.searchParams.set("api_key", session.token);
+        streams.push({ name: row.source_id, title: row.source_id.toUpperCase(), url: url.toString() });
+      } else if (cfg.type === "silo") {
+        const session = await siloLogin(cfg);
+        const detail = await siloGet(session, "/api/v2/catalog/items/" + encodeURIComponent(row.source_item_id));
+        const versions = detail.versions || detail.playback_variants?.flatMap(v => (v.parts || []).flatMap(p => p.versions || [])) || [];
+        const file = versions.find(v => v.file_id || v.media_file_id);
+        const fileId = file?.file_id || file?.media_file_id;
+        if (!fileId) continue;
+        const linkRes = await fetch(session.base + "/api/v2/direct-download/links", {
+          method: "POST", headers: { ...session.headers, "content-type": "application/json" },
+          body: JSON.stringify({ file_id: String(fileId) })
+        });
+        if (!linkRes.ok) continue;
+        const link = await linkRes.json();
+        if (link.url) streams.push({ name: row.source_id, title: row.source_id.toUpperCase(), url: link.url });
+      }
+    } catch (_) { /* One source failing must not suppress other sources. */ }
+  }
+  return streams;
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (request.method === "OPTIONS") return new Response(null, { headers: { "access-control-allow-origin": "*", "access-control-allow-methods": "GET,POST,OPTIONS", "access-control-allow-headers": "content-type,authorization" } });
+    if (url.pathname === "/manifest.json") return json({
+      id: "org.unifiedmedia.library", version: "0.1.0", name: "Unified Media Library",
+      description: "Combined Plexy, Binge and Void libraries",
+      resources: ["catalog", "meta", "stream"], types: ["movie", "series"],
+      catalogs: [
+        { type: "movie", id: "unified_movies", name: "Movies" },
+        { type: "series", id: "unified_tv", name: "TV Shows" }
+      ],
+      idPrefixes: ["tt", "tmdb:", "tvdb:", "umla:"]
+    });
+    if (url.pathname === "/health") {
+      const states = await env.DB.prepare("SELECT source_id,last_success_at,last_attempt_at,last_error,item_count FROM source_state ORDER BY source_id").all();
+      return json({ ok: true, sources: states.results || [] });
+    }
+    if (url.pathname === "/admin/refresh" && request.method === "POST") {
+      if (!env.REFRESH_TOKEN || request.headers.get("authorization") !== "Bearer " + env.REFRESH_TOKEN) return json({ error: "Unauthorized" }, 401);
+      ctx.waitUntil(refreshAll(env));
+      return json({ accepted: true });
+    }
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts[0] === "catalog" && parts.length >= 2) {
+      const type = parts[1] === "unified_movies" ? "movie" : parts[1] === "unified_tv" ? "series" : null;
+      if (!type) return json({ metas: [] });
+      const skip = Number(url.searchParams.get("skip") || 0);
+      const metas = await getCatalog(env, type, Math.max(0, skip));
+      if (!metas.length) ctx.waitUntil(refreshAll(env));
+      return json({ metas });
+    }
+    if (parts[0] === "meta" && parts.length >= 3) {
+      const type = parts[1] === "movie" ? "movie" : "series";
+      const meta = await getMeta(env, type, decodeURIComponent(parts[2].replace(/\.json$/, "")));
+      return json({ meta: meta || undefined });
+    }
+    if (parts[0] === "stream" && parts.length >= 3) {
+      const type = parts[1] === "movie" ? "movie" : "series";
+      const id = decodeURIComponent(parts[2].replace(/\.json$/, ""));
+      return json({ streams: await getStreams(env, type, id) });
+    }
+    return json({ error: "Not found" }, 404);
+  },
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(refreshAll(env));
+  }
+};
