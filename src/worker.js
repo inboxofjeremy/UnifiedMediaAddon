@@ -309,7 +309,7 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
   for (let pageIndex = 0; pageIndex < wantedPages; pageIndex++) {
     const cacheKey = "catalog-page:" + source + ":" + type + ":" + pageIndex;
     let cached = await readPageCache(env, cacheKey);
-    const fresh = cached?.fetched_at && Date.now() - Date.parse(cached.fetched_at) < 6 * 60 * 60 * 1000;
+    const fresh = cached?.fetched_at && Date.now() - Date.parse(cached.fetched_at) < 1 * 60 * 60 * 1000;
     // Establish the parent row before any source_items write. Also repair pages
     // cached by an earlier request that failed between cache and database writes.
     await env.DB.prepare(
