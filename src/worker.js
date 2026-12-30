@@ -310,6 +310,11 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
     const cacheKey = "catalog-page:" + source + ":" + type + ":" + pageIndex;
     let cached = await readPageCache(env, cacheKey);
     const fresh = cached?.fetched_at && Date.now() - Date.parse(cached.fetched_at) < 6 * 60 * 60 * 1000;
+    // Establish the parent row before any source_items write. Also repair pages
+    // cached by an earlier request that failed between cache and database writes.
+    await env.DB.prepare(
+      "INSERT INTO source_state(source_id,source_kind,refresh_generation) VALUES(?,?,1) ON CONFLICT(source_id) DO UPDATE SET source_kind=excluded.source_kind"
+    ).bind(source, kind).run();
     if (!fresh && session) {
       try {
         let page;
@@ -340,7 +345,6 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
           page = { items: data.Items || [], has_more: pageIndex * pageSize + (data.Items || []).length < (data.TotalRecordCount || 0) };
         }
         cached = { ...page, fetched_at: new Date().toISOString() };
-        await writePageCache(env, cacheKey, cached);
         const rows = cached.items.map(raw => {
           const row = itemRecord(source, kind, { ...raw, type: raw.type || (type === "movie" ? "movie" : "series") });
           if (row && kind === "jellyfin") {
@@ -354,6 +358,7 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
         await env.DB.prepare("INSERT OR IGNORE INTO source_state(source_id,source_kind,refresh_generation) VALUES(?,?,1)")
           .bind(source, kind).run();
         await saveRows(env, rows, 1);
+        await writePageCache(env, cacheKey, cached);
         const totalCached = await env.DB.prepare("SELECT COUNT(*) AS count FROM source_items WHERE source_id=? AND generation=1").bind(source).first();
         await env.DB.prepare(
           "INSERT INTO source_state(source_id,source_kind,last_success_at,last_attempt_at,last_error,item_count,refresh_generation) VALUES(?,?,datetime('now'),datetime('now'),NULL,?,1) ON CONFLICT(source_id) DO UPDATE SET source_kind=excluded.source_kind,last_success_at=excluded.last_success_at,last_attempt_at=excluded.last_attempt_at,last_error=NULL,item_count=excluded.item_count,refresh_generation=1"
@@ -366,7 +371,17 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
       }
     }
     if (!cached) break;
-    const rows = cached.items.map(raw => itemRecord(source, kind, { ...raw, type: raw.type || (type === "movie" ? "movie" : "series") })).filter(Boolean);
+    const rows = cached.items.map(raw => {
+      const row = itemRecord(source, kind, { ...raw, type: raw.type || (type === "movie" ? "movie" : "series") });
+      if (row && kind === "jellyfin") {
+        row.poster = raw.ImageTags?.Primary ? session?.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : row.poster;
+        row.backdrop = raw.BackdropImageTags?.[0] ? session?.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : row.backdrop;
+        if (type === "series") row.airDate = normalizeDate(raw.LastEpisode?.PremiereDate || raw.DateLastMediaAdded || raw.PremiereDate);
+      }
+      return row;
+    }).filter(row => row?.sourceItemId);
+    // Always reconcile cached pages into D1; this makes a failed prior write recoverable.
+    await saveRows(env, rows, 1);
     loaded.push(...rows);
     if (!cached.has_more) break;
   }
