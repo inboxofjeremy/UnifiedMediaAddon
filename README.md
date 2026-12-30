@@ -22,15 +22,52 @@ This repository is independent of `Silo2stremio`, `Kidsmovies`, and `UnifiedJell
 
 A refresh is staged under a new generation. Only after a complete, successful source pass is the generation promoted and older rows pruned. If authentication, pagination, or any page fails, the prior generation remains active. Other sources continue refreshing independently.
 
-## Deployment status
+## Deployment
 
-This repository is being built for Cloudflare Workers + D1. It is not deployable until:
-1. A D1 database named `unified-media-addon` is created.
-2. Its database ID is placed in `wrangler.toml`.
-3. The Worker encryption secret is configured.
-4. The setup flow is deployed and each source is connected.
+The Worker is deployed through the included GitHub Actions workflow. Before the first deployment:
 
-Do not put server passwords, profile PINs, access tokens, or API keys in this repository. They belong in encrypted configuration storage / Worker secrets only.
+1. Create a Cloudflare D1 database named `unified-media-addon`.
+2. Replace `REPLACE_WITH_D1_DATABASE_ID` in `wrangler.toml` with that database ID.
+3. Add GitHub repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+4. Add Worker secrets `SOURCES_CONFIG` and `REFRESH_TOKEN` in the Cloudflare Worker settings.
+
+`SOURCES_CONFIG` is a JSON secret. Its structure is:
+
+```json
+{
+  "plexy": {
+    "enabled": true,
+    "type": "silo",
+    "serverUrl": "https://silo.nimrod.to",
+    "username": "YOUR_USERNAME",
+    "password": "YOUR_PASSWORD",
+    "profileId": "YOUR_PROFILE_ID",
+    "pin": "OPTIONAL_PROFILE_PIN"
+  },
+  "binge": {
+    "enabled": true,
+    "type": "silo",
+    "serverUrl": "https://bmsilo1.appboxmanager.xyz",
+    "username": "YOUR_USERNAME",
+    "password": "YOUR_PASSWORD",
+    "profileId": "YOUR_PROFILE_ID",
+    "pin": "OPTIONAL_PROFILE_PIN"
+  },
+  "void": {
+    "enabled": true,
+    "type": "jellyfin",
+    "serverUrl": "https://jellyfin.voidmedia.co.uk",
+    "username": "YOUR_USERNAME",
+    "password": "YOUR_PASSWORD"
+  }
+}
+```
+
+Keep the JSON in Cloudflare Worker secrets, not in GitHub files or chat. `REFRESH_TOKEN` is a separate random secret used to authorize manual refresh requests. Source passwords and profile PINs are not stored in D1.
+
+The scheduled refresh is daily. The first refresh can also be started by POSTing to `/admin/refresh` with `Authorization: Bearer YOUR_REFRESH_TOKEN`. The `/health` endpoint reports each source's last successful refresh and any current error.
+
+The Worker code is an initial implementation and still requires deployment/API verification before it should be treated as production-ready.
 
 ## Source servers
 
