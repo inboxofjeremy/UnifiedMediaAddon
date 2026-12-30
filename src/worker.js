@@ -438,8 +438,25 @@ export default {
       idPrefixes: ["tt", "tmdb:", "tvdb:", "umla:", "umep:"]
     });
     if (url.pathname === "/health") {
+      let configs = {};
+      let configError = null;
+      try {
+        configs = JSON.parse(env.SOURCES_CONFIG || "{}");
+      } catch (error) {
+        configError = "SOURCES_CONFIG is not valid JSON";
+      }
+      const configuredSources = SOURCES.filter(source => configs[source] && configs[source].enabled !== false);
       const states = await env.DB.prepare("SELECT source_id,last_success_at,last_attempt_at,last_error,item_count FROM source_state ORDER BY source_id").all();
-      return json({ ok: true, sources: states.results || [] });
+      const sourceStates = states.results || [];
+      if (!configError && configuredSources.length && sourceStates.length === 0) ctx.waitUntil(refreshAll(env));
+      return json({
+        ok: !configError,
+        config_valid: !configError,
+        configured_sources: configuredSources,
+        config_error: configError,
+        refresh_started: !configError && configuredSources.length > 0 && sourceStates.length === 0,
+        sources: sourceStates
+      });
     }
     if (url.pathname === "/admin/refresh" && request.method === "POST") {
       if (!env.REFRESH_TOKEN || request.headers.get("authorization") !== "Bearer " + env.REFRESH_TOKEN) return json({ error: "Unauthorized" }, 401);
