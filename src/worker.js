@@ -413,6 +413,55 @@ async function getCatalog(env, type, skip = 0) {
     description: row.overview || undefined, releaseInfo: row.year ? String(row.year) : undefined
   }));
 }
+async function ensureSeriesEpisodes(env, seriesRow, cfg) {
+  const cacheKey = "series-episodes:" + seriesRow.source_id + ":" + seriesRow.source_item_id;
+  const cached = await readPageCache(env, cacheKey);
+  if (cached?.fetched_at && Date.now() - Date.parse(cached.fetched_at) < 24 * 60 * 60 * 1000) return;
+  let session;
+  if (cfg.type === "jellyfin") {
+    session = await jellyfinAuth(cfg);
+    const data = await jellyfinGet(session, "/Shows/" + encodeURIComponent(seriesRow.source_item_id) + "/Episodes", {
+      userId: session.userId, fields: "ProviderIds,Overview,PremiereDate,ParentIndexNumber,IndexNumber,SeriesId,ImageTags",
+      startIndex: 0, limit: 10000
+    });
+    const episodes = data.Items || [];
+    const rows = episodes.map(raw => itemRecord(seriesRow.source_id, "jellyfin", raw)).filter(Boolean);
+    await saveRows(env, rows, 1);
+    await writePageCache(env, cacheKey, { fetched_at: new Date().toISOString(), count: rows.length });
+    return;
+  }
+
+  session = await siloLogin(cfg);
+  const seasonsData = await siloGet(session, "/api/v2/catalog/series/" + encodeURIComponent(seriesRow.source_item_id) + "/seasons");
+  const seasons = Array.isArray(seasonsData) ? seasonsData : (seasonsData.items || seasonsData.seasons || []);
+  const seasonNumbers = [...new Set(seasons.map(season => {
+    const candidates = [season.season_number, season.seasonNumber, season.number, season.season, season.index, season.name, season.title];
+    for (const value of candidates) {
+      if (Number.isInteger(Number(value)) && String(value).trim() !== "") return Number(value);
+      const match = String(value ?? "").match(/(?:season|series)\s*(\d+)/i);
+      if (match) return Number(match[1]);
+      if (/^specials?$/i.test(String(value ?? "").trim())) return 0;
+    }
+    return null;
+  }).filter(value => value !== null))].slice(0, 40);
+  const rows = [];
+  for (const seasonNumber of seasonNumbers) {
+    const data = await siloGet(session,
+      "/api/v2/catalog/series/" + encodeURIComponent(seriesRow.source_item_id) + "/seasons/" + encodeURIComponent(String(seasonNumber)) + "/episodes");
+    const episodes = Array.isArray(data) ? data : (data.items || data.episodes || []);
+    for (const raw of episodes) {
+      const row = itemRecord(seriesRow.source_id, "silo", {
+        ...raw, type: "episode",
+        series_id: raw.series_id || raw.series_content_id || seriesRow.source_item_id,
+        season_number: raw.season_number ?? seasonNumber
+      });
+      if (row) rows.push(row);
+    }
+  }
+  await saveRows(env, rows, 1);
+  await writePageCache(env, cacheKey, { fetched_at: new Date().toISOString(), count: rows.length });
+}
+
 async function getMeta(env, type, id) {
   const local = id.match(/^umla:([^:]+):(.+)$/);
   const field = id.startsWith("tt") ? "imdb_id" : id.startsWith("tmdb:") ? "tmdb_id" : id.startsWith("tvdb:") ? "tvdb_id" : null;
@@ -425,6 +474,14 @@ async function getMeta(env, type, id) {
   } else return null;
   const row = rows.results?.[0];
   if (!row) return null;
+  if (type === "series") {
+    const configs = JSON.parse(env.SOURCES_CONFIG || "{}");
+    for (const seriesRow of (rows.results || [])) {
+      const cfg = configs[seriesRow.source_id];
+      if (!cfg) continue;
+      try { await ensureSeriesEpisodes(env, seriesRow, cfg); } catch (_) { /* Keep cached episode metadata if a source is offline. */ }
+    }
+  }
   const meta = {
     id, type, name: row.title, year: row.year ? String(row.year) : undefined,
     poster: row.poster_url || undefined, background: row.backdrop_url || undefined,
