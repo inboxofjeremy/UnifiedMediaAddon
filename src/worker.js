@@ -354,9 +354,10 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
         await env.DB.prepare("INSERT OR IGNORE INTO source_state(source_id,source_kind,refresh_generation) VALUES(?,?,1)")
           .bind(source, kind).run();
         await saveRows(env, rows, 1);
+        const totalCached = await env.DB.prepare("SELECT COUNT(*) AS count FROM source_items WHERE source_id=? AND generation=1").bind(source).first();
         await env.DB.prepare(
-          "INSERT INTO source_state(source_id,source_kind,last_success_at,last_attempt_at,last_error,item_count,refresh_generation) VALUES(?,?,datetime('now'),datetime('now'),NULL,?,1) ON CONFLICT(source_id) DO UPDATE SET source_kind=excluded.source_kind,last_success_at=excluded.last_success_at,last_attempt_at=excluded.last_attempt_at,last_error=NULL,refresh_generation=1"
-        ).bind(source, kind, rows.length).run();
+          "INSERT INTO source_state(source_id,source_kind,last_success_at,last_attempt_at,last_error,item_count,refresh_generation) VALUES(?,?,datetime('now'),datetime('now'),NULL,?,1) ON CONFLICT(source_id) DO UPDATE SET source_kind=excluded.source_kind,last_success_at=excluded.last_success_at,last_attempt_at=excluded.last_attempt_at,last_error=NULL,item_count=excluded.item_count,refresh_generation=1"
+        ).bind(source, kind, Number(totalCached?.count || 0)).run();
       } catch (error) {
         await env.DB.prepare(
           "INSERT INTO source_state(source_id,source_kind,last_attempt_at,last_error,refresh_generation) VALUES(?,?,datetime('now'),?,1) ON CONFLICT(source_id) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,last_error=excluded.last_error"
