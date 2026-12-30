@@ -8,9 +8,10 @@ This repository is independent of `Silo2stremio`, `Kidsmovies`, and `UnifiedJell
 
 - Cloudflare Worker for the manifest, catalogues, metadata, setup, and playback-link requests.
 - Cloudflare D1 for persistent per-source catalogue caches.
-- Separate source state for Plexy, Binge, and Void. A failed source refresh never clears its last successful cache.
-- Silo native v2 profile catalogue browse with cursor pagination; no administrator-only mirror endpoint.
-- Jellyfin REST API pagination for Void.
+- Jellio+-style on-demand catalogue reads: each Stremio catalogue request fetches only the pages needed for that window from each source.
+- Silo native v2 `/api/v2/catalog` cursor pagination for Plexy and Binge; no administrator-only mirror endpoint.
+- Jellyfin `/Items` offset pagination for Void.
+- Successfully fetched source pages are cached in D1 for six hours. If a source is unavailable, previously cached pages remain available; no full-library import or scheduled scan runs.
 - External-ID-first deduplication (IMDb, TMDB, TVDB); title/year matching is a conservative fallback only when external IDs are absent.
 - Movies sorted by release date, newest first. TV shows sorted by latest known episode air date, newest first.
 - Source item IDs and episode IDs are retained so source season numbering and specials are not rewritten.
@@ -18,9 +19,9 @@ This repository is independent of `Silo2stremio`, `Kidsmovies`, and `UnifiedJell
 - Playback links point to the original media server. The Worker must not proxy video bytes.
 - No Cinemeta dependency.
 
-## Cache safety
+## On-demand page cache
 
-A refresh is staged under a new generation. Only after a complete, successful source pass is the generation promoted and older rows pruned. If authentication, pagination, or any page fails, the prior generation remains active. Other sources continue refreshing independently.
+Catalogue pages are requested from each source only when the Stremio catalogue needs them. A page is cached in D1 and reused for six hours. If a source is unavailable, the last cached page is used rather than clearing its data. The Worker does not run a full-library scan on startup, health checks, scheduled triggers, or stream lookups.
 
 ## Deployment
 
@@ -65,7 +66,7 @@ The Worker is deployed through the included GitHub Actions workflow. Before the 
 
 Keep the JSON in Cloudflare Worker secrets, not in GitHub files or chat. `REFRESH_TOKEN` is a separate random secret used to authorize manual refresh requests. Source passwords and profile PINs are not stored in D1.
 
-The scheduled refresh is daily. The first refresh can also be started by POSTing to `/admin/refresh` with `Authorization: Bearer YOUR_REFRESH_TOKEN`. The `/health` endpoint reports each source's last successful refresh and any current error.
+The `/health` endpoint reports source page requests and any connection errors. Catalogue pages populate the cache on demand; there is no manual or scheduled full-library refresh.
 
 The Worker code is an initial implementation and still requires deployment/API verification before it should be treated as production-ready.
 
