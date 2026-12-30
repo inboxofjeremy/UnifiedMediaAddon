@@ -261,13 +261,12 @@ async function refreshOne(env, source, cfg) {
   }
 }
 
-async function refreshAll(env) {
-  const configs = JSON.parse(env.SOURCES_CONFIG || "{}");
-  for (const source of SOURCES) {
-    const cfg = configs[source];
-    if (cfg?.enabled === false || !cfg) continue;
-    await refreshOne(env, source, cfg);
-  }
+// Full-library background indexing is deliberately disabled.
+// The addon is being moved to Jellio+-style on-demand, paginated catalogue
+// requests. Do not run the previous full-library scan from health, catalog,
+// manual refresh, or the scheduled trigger.
+async function refreshAll(_env) {
+  return { disabled: true, reason: "On-demand catalogue implementation pending" };
 }
 
 function catalogId(row) {
