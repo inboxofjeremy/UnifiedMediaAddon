@@ -283,7 +283,99 @@ function dedupeKey(row) {
   return "title:" + row.title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() + ":" + (row.year || "");
 }
 
+async function readPageCache(env, key) {
+  const row = await env.DB.prepare("SELECT value FROM addon_meta WHERE key=?").bind(key).first();
+  if (!row?.value) return null;
+  try { return JSON.parse(row.value); } catch { return null; }
+}
+
+async function writePageCache(env, key, value) {
+  await env.DB.prepare("INSERT INTO addon_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    .bind(key, JSON.stringify(value)).run();
+}
+
+async function loadSourceWindow(env, source, cfg, type, targetCount) {
+  const pageSize = 100;
+  const wantedPages = Math.max(1, Math.ceil(targetCount / pageSize));
+  const kind = cfg.type;
+  let session = null;
+  try {
+    session = kind === "silo" ? await siloLogin(cfg) : await jellyfinAuth(cfg);
+  } catch (error) {
+    // Cached pages remain usable while a source is unavailable.
+  }
+
+  const loaded = [];
+  for (let pageIndex = 0; pageIndex < wantedPages; pageIndex++) {
+    const cacheKey = "catalog-page:" + source + ":" + type + ":" + pageIndex;
+    let cached = await readPageCache(env, cacheKey);
+    const fresh = cached?.fetched_at && Date.now() - Date.parse(cached.fetched_at) < 6 * 60 * 60 * 1000;
+    if (!fresh && session) {
+      try {
+        let page;
+        if (kind === "silo") {
+          let cursor = null;
+          if (pageIndex > 0) {
+            const previous = await readPageCache(env, "catalog-page:" + source + ":" + type + ":" + (pageIndex - 1));
+            cursor = previous?.next_cursor || null;
+            if (!cursor) break;
+          }
+          const params = {
+            type, limit: pageSize, cursor, image_size: "medium",
+            sort: type === "movie" ? "-release_date" : "-last_air_date"
+          };
+          const data = await siloGet(session, "/api/v2/catalog", params);
+          page = {
+            items: Array.isArray(data) ? data : (data.items || []),
+            next_cursor: data.page?.next_cursor || null,
+            has_more: Boolean(data.page?.has_more)
+          };
+        } else {
+          const data = await jellyfinGet(session, "/Items", {
+            userId: session.userId, includeItemTypes: type === "movie" ? "Movie" : "Series",
+            recursive: true, fields: "ProviderIds,Overview,PremiereDate,ProductionYear,DateLastMediaAdded,ImageTags,BackdropImageTags",
+            sortBy: type === "movie" ? "PremiereDate" : "DateLastMediaAdded",
+            sortOrder: "Descending", startIndex: pageIndex * pageSize, limit: pageSize
+          });
+          page = { items: data.Items || [], has_more: pageIndex * pageSize + (data.Items || []).length < (data.TotalRecordCount || 0) };
+        }
+        cached = { ...page, fetched_at: new Date().toISOString() };
+        await writePageCache(env, cacheKey, cached);
+        const rows = cached.items.map(raw => {
+          const row = itemRecord(source, kind, { ...raw, type: raw.type || (type === "movie" ? "movie" : "series") });
+          if (row && kind === "jellyfin") {
+            row.poster = raw.ImageTags?.Primary ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : null;
+            row.backdrop = raw.BackdropImageTags?.[0] ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : null;
+            if (type === "series") row.airDate = normalizeDate(raw.LastEpisode?.PremiereDate || raw.DateLastMediaAdded || raw.PremiereDate);
+          }
+          if (row?.sourceItemId) return row;
+          return null;
+        }).filter(Boolean);
+        await saveRows(env, rows, 1);
+        await env.DB.prepare(
+          "INSERT INTO source_state(source_id,source_kind,last_success_at,last_attempt_at,last_error,item_count,refresh_generation) VALUES(?,?,datetime('now'),datetime('now'),NULL,?,1) ON CONFLICT(source_id) DO UPDATE SET source_kind=excluded.source_kind,last_success_at=excluded.last_success_at,last_attempt_at=excluded.last_attempt_at,last_error=NULL,refresh_generation=1"
+        ).bind(source, kind, rows.length).run();
+      } catch (error) {
+        await env.DB.prepare(
+          "INSERT INTO source_state(source_id,source_kind,last_attempt_at,last_error,refresh_generation) VALUES(?,?,datetime('now'),?,1) ON CONFLICT(source_id) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,last_error=excluded.last_error"
+        ).bind(source, kind, String(error?.message || error).slice(0,500)).run();
+        if (!cached) break;
+      }
+    }
+    if (!cached) break;
+    const rows = cached.items.map(raw => itemRecord(source, kind, { ...raw, type: raw.type || (type === "movie" ? "movie" : "series") })).filter(Boolean);
+    loaded.push(...rows);
+    if (!cached.has_more) break;
+  }
+  return loaded;
+}
+
 async function getCatalog(env, type, skip = 0) {
+  const configs = JSON.parse(env.SOURCES_CONFIG || "{}");
+  const targetCount = Math.max(100, Math.min(1000, skip + 100));
+  await Promise.all(SOURCES.filter(source => configs[source] && configs[source].enabled !== false)
+    .map(source => loadSourceWindow(env, source, configs[source], type, targetCount).catch(() => [])));
+
   const rows = await env.DB.prepare(
     `WITH active AS (
       SELECT i.*,
@@ -298,10 +390,9 @@ async function getCatalog(env, type, skip = 0) {
            WHERE e.source_id=i.source_id AND e.series_source_item_id=i.source_item_id
              AND e.item_type='episode' AND e.generation=i.generation),
           i.air_date
-        ) ELSE i.air_date END AS sort_air_date
+        ) ELSE i.release_date END AS sort_date
       FROM source_items i
-      JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation
-      WHERE i.item_type=?
+      WHERE i.item_type=? AND i.generation=1
     ), ranked AS (
       SELECT active.*,
         ROW_NUMBER() OVER (
@@ -312,11 +403,9 @@ async function getCatalog(env, type, skip = 0) {
       FROM active
     )
     SELECT * FROM ranked WHERE duplicate_rank=1
-    ORDER BY
-      CASE WHEN ?='movie' THEN release_date ELSE sort_air_date END DESC,
-      title COLLATE NOCASE ASC
+    ORDER BY sort_date DESC, title COLLATE NOCASE ASC
     LIMIT 100 OFFSET ?`
-  ).bind(type, type, type, Math.max(0, skip)).all();
+  ).bind(type, type, Math.max(0, skip)).all();
   return (rows.results || []).map(row => ({
     id: catalogId(row), type: type === "movie" ? "movie" : "series",
     name: row.title, year: row.year ? String(row.year) : undefined,
@@ -447,7 +536,7 @@ export default {
       const configuredSources = SOURCES.filter(source => configs[source] && configs[source].enabled !== false);
       const states = await env.DB.prepare("SELECT source_id,last_success_at,last_attempt_at,last_error,item_count FROM source_state ORDER BY source_id").all();
       const sourceStates = states.results || [];
-      if (!configError && configuredSources.length && sourceStates.length === 0) ctx.waitUntil(refreshAll(env));
+      
       return json({
         ok: !configError,
         config_valid: !configError,
@@ -468,7 +557,7 @@ export default {
       if (!type) return json({ metas: [] });
       const skip = Number(url.searchParams.get("skip") || 0);
       const metas = await getCatalog(env, type, Math.max(0, skip));
-      if (!metas.length) ctx.waitUntil(refreshAll(env));
+      
       return json({ metas });
     }
     if (parts[0] === "meta" && parts.length >= 3) {
