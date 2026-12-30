@@ -301,12 +301,15 @@ async function getCatalog(env, type, skip = 0) {
 }
 
 async function getMeta(env, type, id) {
+  const local = id.match(/^umla:([^:]+):(.+)$/);
   const field = id.startsWith("tt") ? "imdb_id" : id.startsWith("tmdb:") ? "tmdb_id" : id.startsWith("tvdb:") ? "tvdb_id" : null;
-  if (!field) return null;
-  const value = id.startsWith("tmdb:") || id.startsWith("tvdb:") ? id.slice(id.indexOf(":") + 1) : id;
-  const rows = await env.DB.prepare(
-    `SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.item_type=? AND i.${field}=? LIMIT 10`
-  ).bind(type, value).all();
+  let rows;
+  if (local) {
+    rows = await env.DB.prepare("SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.source_id=? AND i.source_item_id=? AND i.item_type=? LIMIT 1").bind(local[1], local[2], type).all();
+  } else if (field) {
+    const value = id.startsWith("tmdb:") || id.startsWith("tvdb:") ? id.slice(id.indexOf(":") + 1) : id;
+    rows = await env.DB.prepare(`SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.item_type=? AND i.${field}=? LIMIT 10`).bind(type, value).all();
+  } else return null;
   const row = rows.results?.[0];
   if (!row) return null;
   const meta = {
@@ -329,13 +332,13 @@ async function getMeta(env, type, id) {
 
 async function getStreams(env, type, id) {
   const match = id.match(/^(tt[^:]+|tmdb:\d+|tvdb:\d+)(?::(\d+):(\d+))?$/i);
-  const local = id.match(/^umla:([^:]+):(.+)$/);
+  const local = id.match(/^umla:([^:]+):(.+?)(?::(\d+):(\d+))?$/);
   if (!match && !local) return [];
   const baseId = match?.[1] || null;
   const field = baseId ? (baseId.startsWith("tt") ? "imdb_id" : baseId.startsWith("tmdb:") ? "tmdb_id" : "tvdb_id") : null;
   const value = baseId ? (baseId.startsWith("tt") ? baseId : baseId.slice(baseId.indexOf(":") + 1)) : null;
   const rows = field
-    ? await env.DB.prepare(\`SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.\${field}=? AND i.item_type=? LIMIT 10\`).bind(value, type === "movie" ? "movie" : "series").all()
+    ? await env.DB.prepare(`SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.${field}=? AND i.item_type=? LIMIT 10`).bind(value, type === "movie" ? "movie" : "series").all()
     : await env.DB.prepare("SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.source_id=? AND i.source_item_id=? AND i.item_type=? LIMIT 1").bind(local[1], local[2], type === "movie" ? "movie" : "series").all();
   const streams = [];
   const configs = JSON.parse(env.SOURCES_CONFIG || "{}");
@@ -345,9 +348,11 @@ async function getStreams(env, type, id) {
     try {
       let playbackId = row.source_item_id;
       if (type === "series") {
-        if (!match || match[2] === undefined) continue;
+        const season = match ? match[2] : local?.[3];
+        const episode = match ? match[3] : local?.[4];
+        if (season === undefined || episode === undefined) continue;
         const ep = await env.DB.prepare("SELECT * FROM source_items WHERE source_id=? AND series_source_item_id=? AND item_type='episode' AND season_number=? AND episode_number=? AND generation=(SELECT refresh_generation FROM source_state WHERE source_id=?) LIMIT 1")
-          .bind(row.source_id, row.source_item_id, Number(match[2]), Number(match[3]), row.source_id).first();
+          .bind(row.source_id, row.source_item_id, Number(season), Number(episode), row.source_id).first();
         if (!ep) continue;
         playbackId = ep.source_item_id;
       }
