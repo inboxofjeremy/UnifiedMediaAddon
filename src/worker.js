@@ -53,7 +53,7 @@ function itemRecord(source, kind, item) {
     title,
     year: Number(item.year || item.ProductionYear || (date && date.slice(0, 4))) || null,
     releaseDate: normalizeDate(item.release_date || item.PremiereDate || item.first_air_date),
-    airDate: normalizeDate(item.air_date || item.AirDate || (type === "episode" ? item.release_date : null)),
+    airDate: normalizeDate(item.air_date || item.AirDate || (type === "episode" ? (item.PremiereDate || item.release_date) : null)),
     seriesId: item.series_id || item.SeriesId || item.series_content_id || null,
     season: Number.isInteger(Number(item.season_number ?? item.ParentIndexNumber)) ? Number(item.season_number ?? item.ParentIndexNumber) : null,
     episode: Number.isInteger(Number(item.episode_number ?? item.IndexNumber)) ? Number(item.episode_number ?? item.IndexNumber) : null,
@@ -270,36 +270,45 @@ function dedupeKey(row) {
 
 async function getCatalog(env, type, skip = 0) {
   const rows = await env.DB.prepare(
-    `SELECT i.*,
-      CASE WHEN ?='series' THEN COALESCE(
-        (SELECT MAX(e.air_date) FROM source_items e
-         WHERE e.source_id=i.source_id AND e.series_source_item_id=i.source_item_id
-           AND e.item_type='episode' AND e.generation=i.generation),
-        i.air_date
-      ) ELSE i.air_date END AS sort_air_date
-     FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation
-     WHERE i.item_type=? ORDER BY i.source_id,i.source_item_id LIMIT 20000`
-  ).bind(type,type).all();
-  const chosen = new Map();
-  for (const row of rows.results || []) {
-    const key = dedupeKey(row);
-    const old = chosen.get(key);
-    if (!old || (row.imdb_id && !old.imdb_id) || (row.poster_url && !old.poster_url)) chosen.set(key, row);
-  }
-  const items = [...chosen.values()];
-  items.sort((a,b) => {
-    const da = type === "movie" ? a.release_date : a.sort_air_date;
-    const db = type === "movie" ? b.release_date : b.sort_air_date;
-    return String(db || "").localeCompare(String(da || "")) || a.title.localeCompare(b.title);
-  });
-  return items.slice(skip, skip + 100).map(row => ({
+    `WITH active AS (
+      SELECT i.*,
+        CASE
+          WHEN i.imdb_id IS NOT NULL AND i.imdb_id<>'' THEN 'imdb:' || lower(i.imdb_id)
+          WHEN i.tmdb_id IS NOT NULL AND i.tmdb_id<>'' THEN 'tmdb:' || i.tmdb_id
+          WHEN i.tvdb_id IS NOT NULL AND i.tvdb_id<>'' THEN 'tvdb:' || i.tvdb_id
+          ELSE 'title:' || lower(trim(i.title)) || ':' || COALESCE(CAST(i.year AS TEXT),'')
+        END AS dedupe_key,
+        CASE WHEN ?='series' THEN COALESCE(
+          (SELECT MAX(e.air_date) FROM source_items e
+           WHERE e.source_id=i.source_id AND e.series_source_item_id=i.source_item_id
+             AND e.item_type='episode' AND e.generation=i.generation),
+          i.air_date
+        ) ELSE i.air_date END AS sort_air_date
+      FROM source_items i
+      JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation
+      WHERE i.item_type=?
+    ), ranked AS (
+      SELECT active.*,
+        ROW_NUMBER() OVER (
+          PARTITION BY dedupe_key
+          ORDER BY CASE source_id WHEN 'plexy' THEN 1 WHEN 'binge' THEN 2 ELSE 3 END,
+                   CASE WHEN poster_url IS NOT NULL THEN 0 ELSE 1 END
+        ) AS duplicate_rank
+      FROM active
+    )
+    SELECT * FROM ranked WHERE duplicate_rank=1
+    ORDER BY
+      CASE WHEN ?='movie' THEN release_date ELSE sort_air_date END DESC,
+      title COLLATE NOCASE ASC
+    LIMIT 100 OFFSET ?`
+  ).bind(type, type, type, Math.max(0, skip)).all();
+  return (rows.results || []).map(row => ({
     id: catalogId(row), type: type === "movie" ? "movie" : "series",
     name: row.title, year: row.year ? String(row.year) : undefined,
     poster: row.poster_url || undefined, background: row.backdrop_url || undefined,
     description: row.overview || undefined, releaseInfo: row.year ? String(row.year) : undefined
   }));
 }
-
 async function getMeta(env, type, id) {
   const local = id.match(/^umla:([^:]+):(.+)$/);
   const field = id.startsWith("tt") ? "imdb_id" : id.startsWith("tmdb:") ? "tmdb_id" : id.startsWith("tvdb:") ? "tvdb_id" : null;
