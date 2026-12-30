@@ -351,6 +351,8 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
           if (row?.sourceItemId) return row;
           return null;
         }).filter(Boolean);
+        await env.DB.prepare("INSERT OR IGNORE INTO source_state(source_id,source_kind,refresh_generation) VALUES(?,?,1)")
+          .bind(source, kind).run();
         await saveRows(env, rows, 1);
         await env.DB.prepare(
           "INSERT INTO source_state(source_id,source_kind,last_success_at,last_attempt_at,last_error,item_count,refresh_generation) VALUES(?,?,datetime('now'),datetime('now'),NULL,?,1) ON CONFLICT(source_id) DO UPDATE SET source_kind=excluded.source_kind,last_success_at=excluded.last_success_at,last_attempt_at=excluded.last_attempt_at,last_error=NULL,refresh_generation=1"
