@@ -431,8 +431,8 @@ export default {
       return json({ accepted: true });
     }
     const parts = url.pathname.split("/").filter(Boolean);
-    if (parts[0] === "catalog" && parts.length >= 2) {
-      const type = parts[1] === "unified_movies" ? "movie" : parts[1] === "unified_tv" ? "series" : null;
+    if (parts[0] === "catalog" && parts.length >= 3) {
+      const type = parts[2].replace(/\\.json$/, "") === "unified_movies" ? "movie" : parts[2].replace(/\\.json$/, "") === "unified_tv" ? "series" : null;
       if (!type) return json({ metas: [] });
       const skip = Number(url.searchParams.get("skip") || 0);
       const metas = await getCatalog(env, type, Math.max(0, skip));
