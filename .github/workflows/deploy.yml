@@ -17,6 +17,9 @@ jobs:
         with:
           node-version: 22
 
+      - name: Check Worker syntax
+        run: node --input-type=module --check < src/worker.js
+
       - name: Apply D1 schema
         run: npx wrangler@4 d1 execute unified-media-addon --remote --file=./schema.sql
         env:
