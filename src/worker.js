@@ -374,8 +374,8 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
     const rows = cached.items.map(raw => {
       const row = itemRecord(source, kind, { ...raw, type: raw.type || (type === "movie" ? "movie" : "series") });
       if (row && kind === "jellyfin") {
-        row.poster = raw.ImageTags?.Primary ? session?.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : row.poster;
-        row.backdrop = raw.BackdropImageTags?.[0] ? session?.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : row.backdrop;
+        row.poster = raw.ImageTags?.Primary && session ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Primary?api_key=" + encodeURIComponent(session.token) : row.poster;
+        row.backdrop = raw.BackdropImageTags?.[0] && session ? session.base + "/Items/" + encodeURIComponent(raw.Id) + "/Images/Backdrop/0?api_key=" + encodeURIComponent(session.token) : row.backdrop;
         if (type === "series") row.airDate = normalizeDate(raw.LastEpisode?.PremiereDate || raw.DateLastMediaAdded || raw.PremiereDate);
       }
       return row;
