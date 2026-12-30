@@ -120,7 +120,7 @@ async function refreshSilo(env, source, cfg, kind) {
       const items = Array.isArray(data) ? data : (data.items || []);
       const batch = [];
       for (const raw of items) {
-        const row = itemRecord(source, kind, raw);
+        const row = itemRecord(source, kind, { ...raw, type: raw.type || type });
         if (row?.sourceItemId) batch.push(row);
       }
       await saveRows(env, batch, generation);
