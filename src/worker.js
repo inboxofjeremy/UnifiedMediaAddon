@@ -53,7 +53,7 @@ function itemRecord(source, kind, item) {
     title,
     year: Number(item.year || item.ProductionYear || (date && date.slice(0, 4))) || null,
     releaseDate: normalizeDate(item.release_date || item.PremiereDate || item.first_air_date),
-    airDate: normalizeDate(item.air_date || item.AirDate || (type === "episode" ? (item.PremiereDate || item.release_date) : null)),
+    airDate: normalizeDate(item.air_date || item.AirDate || (type === "series" ? (item.last_air_date || item.last_episode_air_date) : null) || (type === "episode" ? (item.PremiereDate || item.release_date) : null)),
     seriesId: item.series_id || item.SeriesId || item.series_content_id || null,
     season: Number.isInteger(Number(item.season_number ?? item.ParentIndexNumber)) ? Number(item.season_number ?? item.ParentIndexNumber) : null,
     episode: Number.isInteger(Number(item.episode_number ?? item.IndexNumber)) ? Number(item.episode_number ?? item.IndexNumber) : null,
