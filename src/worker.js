@@ -330,10 +330,14 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
             sort: type === "movie" ? "-release_date" : "-last_air_date"
           };
           const data = await siloGet(session, "/api/v2/catalog", params);
+          const nextCursor = data.page?.next_cursor || data.next_cursor || null;
           page = {
             items: Array.isArray(data) ? data : (data.items || []),
-            next_cursor: data.page?.next_cursor || null,
-            has_more: Boolean(data.page?.has_more)
+            next_cursor: nextCursor,
+            // A cursor is authoritative evidence that another Silo page exists.
+            // Some server versions omit or misreport has_more while still
+            // returning next_cursor.
+            has_more: Boolean(nextCursor || data.page?.has_more || data.has_more)
           };
         } else {
           const data = await jellyfinGet(session, "/Items", {
