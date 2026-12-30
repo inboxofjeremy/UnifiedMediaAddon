@@ -5,7 +5,7 @@ compatibility_date = "2026-12-30"
 [[d1_databases]]
 binding = "DB"
 database_name = "unified-media-addon"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "7eea9b76-333f-4e02-8e51-85b3e77f8df7"
 
 [triggers]
 crons = ["17 8 * * *"]
