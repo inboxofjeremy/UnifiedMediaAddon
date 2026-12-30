@@ -339,52 +339,59 @@ async function getMeta(env, type, id) {
         if (!episodesByNumber.has(key)) episodesByNumber.set(key, ep);
       }
     }
-    meta.videos = [...episodesByNumber.values()]
-      .sort((a,b) => (a.season_number ?? 0) - (b.season_number ?? 0) || (a.episode_number ?? 0) - (b.episode_number ?? 0))
-      .map(ep => ({
-        id: id + ":" + (ep.season_number ?? 0) + ":" + (ep.episode_number ?? 0),
-        title: ep.title, season: ep.season_number ?? 0, episode: ep.episode_number ?? 0,
-        released: ep.air_date || undefined
+    const episodesById = new Map();
+    for (const ep of episodesByNumber.values()) {
+      const episodeId = ep.imdb_id ? "umep:imdb:" + ep.imdb_id :
+        ep.tmdb_id ? "umep:tmdb:" + ep.tmdb_id :
+        ep.tvdb_id ? "umep:tvdb:" + ep.tvdb_id :
+        "umep:src:" + ep.source_id + ":" + ep.source_item_id;
+      if (!episodesById.has(episodeId)) episodesById.set(episodeId, ep);
+    }
+    meta.videos = [...episodesById.entries()]
+      .sort((a,b) => (a[1].season_number ?? 0) - (b[1].season_number ?? 0) || (a[1].episode_number ?? 0) - (b[1].episode_number ?? 0))
+      .map(([episodeId, ep]) => ({
+        id: episodeId, title: ep.title, season: ep.season_number ?? 0,
+        episode: ep.episode_number ?? 0, released: ep.air_date || undefined
       }));
   }
   return meta;
 }
 
 async function getStreams(env, type, id) {
-  const match = id.match(/^(tt[^:]+|tmdb:\d+|tvdb:\d+)(?::(\d+):(\d+))?$/i);
-  const local = id.match(/^umla:([^:]+):(.+?)(?::(\d+):(\d+))?$/);
-  if (!match && !local) return [];
-  const baseId = match?.[1] || null;
-  const field = baseId ? (baseId.startsWith("tt") ? "imdb_id" : baseId.startsWith("tmdb:") ? "tmdb_id" : "tvdb_id") : null;
-  const value = baseId ? (baseId.startsWith("tt") ? baseId : baseId.slice(baseId.indexOf(":") + 1)) : null;
-  const rows = field
-    ? await env.DB.prepare(`SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.${field}=? AND i.item_type=? LIMIT 10`).bind(value, type === "movie" ? "movie" : "series").all()
-    : await env.DB.prepare("SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.source_id=? AND i.source_item_id=? AND i.item_type=? LIMIT 1").bind(local[1], local[2], type === "movie" ? "movie" : "series").all();
+  let rows;
+  if (type === "series" && id.startsWith("umep:")) {
+    const p = id.split(":");
+    if (p[1] === "src" && p.length >= 4) {
+      rows = await env.DB.prepare("SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.source_id=? AND i.source_item_id=? AND i.item_type='episode' LIMIT 1").bind(p[2], p.slice(3).join(":")).all();
+    } else if (["imdb","tmdb","tvdb"].includes(p[1])) {
+      const field = p[1] === "imdb" ? "imdb_id" : p[1] === "tmdb" ? "tmdb_id" : "tvdb_id";
+      rows = await env.DB.prepare(`SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.item_type='episode' AND i.${field}=? LIMIT 10`).bind(p.slice(2).join(":")).all();
+    } else return [];
+  } else {
+    const local = id.match(/^umla:([^:]+):(.+)$/);
+    const field = id.startsWith("tt") ? "imdb_id" : id.startsWith("tmdb:") ? "tmdb_id" : id.startsWith("tvdb:") ? "tvdb_id" : null;
+    if (local) {
+      rows = await env.DB.prepare("SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.source_id=? AND i.source_item_id=? AND i.item_type='movie' LIMIT 1").bind(local[1], local[2]).all();
+    } else if (field && type === "movie") {
+      const value = id.startsWith("tmdb:") || id.startsWith("tvdb:") ? id.slice(id.indexOf(":") + 1) : id;
+      rows = await env.DB.prepare(`SELECT i.* FROM source_items i JOIN source_state s ON s.source_id=i.source_id AND s.refresh_generation=i.generation WHERE i.${field}=? AND i.item_type='movie' LIMIT 10`).bind(value).all();
+    } else return [];
+  }
   const streams = [];
   const configs = JSON.parse(env.SOURCES_CONFIG || "{}");
   for (const row of rows.results || []) {
     const cfg = configs[row.source_id];
     if (!cfg) continue;
     try {
-      let playbackId = row.source_item_id;
-      if (type === "series") {
-        const season = match ? match[2] : local?.[3];
-        const episode = match ? match[3] : local?.[4];
-        if (season === undefined || episode === undefined) continue;
-        const ep = await env.DB.prepare("SELECT * FROM source_items WHERE source_id=? AND series_source_item_id=? AND item_type='episode' AND season_number=? AND episode_number=? AND generation=(SELECT refresh_generation FROM source_state WHERE source_id=?) LIMIT 1")
-          .bind(row.source_id, row.source_item_id, Number(season), Number(episode), row.source_id).first();
-        if (!ep) continue;
-        playbackId = ep.source_item_id;
-      }
       if (cfg.type === "jellyfin") {
         const session = await jellyfinAuth(cfg);
-        const url = new URL(session.base + "/Videos/" + encodeURIComponent(playbackId) + "/stream");
+        const url = new URL(session.base + "/Videos/" + encodeURIComponent(row.source_item_id) + "/stream");
         url.searchParams.set("static", "true");
         url.searchParams.set("api_key", session.token);
         streams.push({ name: row.source_id, title: row.source_id.toUpperCase(), url: url.toString() });
       } else if (cfg.type === "silo") {
         const session = await siloLogin(cfg);
-        const detail = await siloGet(session, "/api/v2/catalog/items/" + encodeURIComponent(playbackId));
+        const detail = await siloGet(session, "/api/v2/catalog/items/" + encodeURIComponent(row.source_item_id));
         const versions = detail.versions || detail.playback_variants?.flatMap(v => (v.parts || []).flatMap(p => p.versions || [])) || [];
         const file = versions.find(v => v.file_id || v.media_file_id);
         const fileId = file?.file_id || file?.media_file_id;
@@ -413,7 +420,7 @@ export default {
         { type: "movie", id: "unified_movies", name: "Movies" },
         { type: "series", id: "unified_tv", name: "TV Shows" }
       ],
-      idPrefixes: ["tt", "tmdb:", "tvdb:", "umla:"]
+      idPrefixes: ["tt", "tmdb:", "tvdb:", "umla:", "umep:"]
     });
     if (url.pathname === "/health") {
       const states = await env.DB.prepare("SELECT source_id,last_success_at,last_attempt_at,last_error,item_count FROM source_state ORDER BY source_id").all();
