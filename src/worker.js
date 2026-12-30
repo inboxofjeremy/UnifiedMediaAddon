@@ -629,8 +629,15 @@ export default {
     if (parts[0] === "catalog" && parts.length >= 3) {
       const type = parts[2].replace(/\.json$/, "") === "unified_movies" ? "movie" : parts[2].replace(/\.json$/, "") === "unified_tv" ? "series" : null;
       if (!type) return json({ metas: [] });
-      const skip = Number(url.searchParams.get("skip") || 0);
-      const metas = await getCatalog(env, type, Math.max(0, skip));
+      // Stremio sends catalog extras in the path (for example
+      // /catalog/movie/unified_movies/skip=100.json), not as query params.
+      // Accept both forms for compatibility with other clients.
+      const extraSegment = parts[3] ? parts[3].replace(/\.json$/, "") : "";
+      const pathExtras = new URLSearchParams(extraSegment);
+      const skipValue = url.searchParams.get("skip") ?? pathExtras.get("skip") ?? "0";
+      const parsedSkip = Number(skipValue);
+      const skip = Number.isFinite(parsedSkip) && parsedSkip > 0 ? Math.floor(parsedSkip) : 0;
+      const metas = await getCatalog(env, type, skip);
       
       return json({ metas });
     }
