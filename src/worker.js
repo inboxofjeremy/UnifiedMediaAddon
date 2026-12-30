@@ -411,6 +411,24 @@ async function loadSourceWindow(env, source, cfg, type, targetCount) {
       }
     }
     if (!cached) break;
+    // Older cached Jellyfin pages were stored before artwork URLs were embedded
+    // in the page cache. Recover their already-stored URLs once without logging
+    // back into Jellyfin, then persist the enriched cache page.
+    if (kind === "jellyfin" && !session && cached.items.some(raw => raw._unified_poster === undefined)) {
+      const ids = cached.items.map(raw => String(raw.Id || raw.id || "")).filter(Boolean);
+      if (ids.length) {
+        const placeholders = ids.map(() => "?").join(",");
+        const artwork = await env.DB.prepare(
+          "SELECT source_item_id,poster_url,backdrop_url FROM source_items WHERE source_id=? AND generation=1 AND source_item_id IN (" + placeholders + ")"
+        ).bind(source, ...ids).all();
+        const byId = new Map((artwork.results || []).map(row => [row.source_item_id, row]));
+        cached.items = cached.items.map(raw => {
+          const saved = byId.get(String(raw.Id || raw.id || ""));
+          return { ...raw, _unified_poster: saved?.poster_url || null, _unified_backdrop: saved?.backdrop_url || null };
+        });
+        await writePageCache(env, cacheKey, cached);
+      }
+    }
     const rows = cached.items.map(raw => {
       const row = itemRecord(source, kind, { ...raw, type: raw.type || (type === "movie" ? "movie" : "series") });
       if (row && kind === "jellyfin") {
