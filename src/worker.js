@@ -601,14 +601,13 @@ export default {
         config_valid: !configError,
         configured_sources: configuredSources,
         config_error: configError,
-        refresh_started: !configError && configuredSources.length > 0 && sourceStates.length === 0,
+        refresh_started: false,
         sources: sourceStates
       });
     }
     if (url.pathname === "/admin/refresh" && request.method === "POST") {
       if (!env.REFRESH_TOKEN || request.headers.get("authorization") !== "Bearer " + env.REFRESH_TOKEN) return json({ error: "Unauthorized" }, 401);
-      ctx.waitUntil(refreshAll(env));
-      return json({ accepted: true });
+      return json({ error: "Full-library refresh is disabled. Catalogue pages are fetched on demand." }, 410);
     }
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts[0] === "catalog" && parts.length >= 3) {
